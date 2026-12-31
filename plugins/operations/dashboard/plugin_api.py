@@ -172,7 +172,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -3403,8 +3403,9 @@ def card_assign(task_id: str, profile: str = Body(..., embed=True),
         # Kanban has no reschedule, so a scheduled card is released above and parked again here; one a
         # dispatcher claimed in between is left running rather than parked under its worker.
         when = datetime.fromtimestamp(start_at).strftime("%Y-%m-%d %H:%M")
+        until = datetime.fromtimestamp(start_at, timezone.utc).isoformat()
         if (released and kanban_db.get_task(k, task_id).status not in ("todo", "ready")) or not kanban_db.schedule_task(
-                k, task_id, reason=f"Start at {when} (operations:{start_at})"):
+                k, task_id, reason=f"Start at {when} (operations:{start_at})", until=until):
             raise RuntimeError(f"{task_id} is {kanban_db.get_task(k, task_id).status}, not scheduled for {when}; "
                                "check it on the Kanban page")
         return True
@@ -3442,13 +3443,12 @@ def _start_limits(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _start_one_card(task_id: str, cfg: Dict[str, Any], limits: Dict[str, Any]) -> Optional[Any]:
-    """Start this card, and only this card, through the dispatcher's public one-card step.
+    """Start this card through start_task_once when this Hermes has it.
 
-    hermes_cli.kanban_db_dispatch.start_task_once takes the board's own tick lock, applies the same
-    spawn budget, per-profile cap and guards a tick would, and claims and spawns only this card;
-    nothing else in ready is promoted, reclaimed or started. None when this Hermes predates it: then
-    dispatch_once is the only way to start a card and it ticks the whole board, so the caller falls
-    back to it and says which other cards that cost.
+    That step takes the board's tick lock, applies the same spawn budget, per-profile cap and
+    guards a tick would, and claims and spawns only this card. None when this Hermes predates it;
+    the caller then uses _start_this_card, which does the same for one row and does not tick the
+    board.
     """
     start = getattr(kbd, "start_task_once", None)
     if start is None:
@@ -3459,41 +3459,84 @@ def _start_one_card(task_id: str, cfg: Dict[str, Any], limits: Dict[str, Any]) -
                      default_assignee=(cfg.get("default_assignee") or "").strip() or None)
 
 
-def _tick_board(cfg: Dict[str, Any], limits: Dict[str, Any]) -> Any:
-    """One whole-board dispatcher tick, for a Hermes without start_task_once."""
+def _start_this_card(task_id: str, cfg: Dict[str, Any], limits: Dict[str, Any]) -> Any:
+    """Start this one ready card when this Hermes has no start_task_once.
+
+    Uses the dispatcher's one-row step under the same tick lock and budget. Does not reclaim,
+    promote, walk the review lane, or call dispatch_once, so another ready card stays ready.
+    The lock is the board file this connection writes, not kanban_db_path(), so a test board is
+    not the live one.
+    """
     with connect_closing(_KANBAN_DB) as k:
-        return kbd.dispatch_once(
-            k, default_assignee=(cfg.get("default_assignee") or "").strip() or None, **limits)
+        row = k.execute(
+            "SELECT id, assignee FROM tasks "
+            "WHERE id = ? AND status = 'ready' AND claim_lock IS NULL",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return kbd.DispatchResult()
+        with kbd._kbc._dispatch_tick_lock(Path(_KANBAN_DB)) as held:
+            if not held:
+                return kbd.DispatchResult(skipped_locked=True)
+            result = kbd.DispatchResult()
+            may_spawn, _budget = kbd._tick_spawn_budget(
+                k, result,
+                max_spawn=limits["max_spawn"],
+                max_in_progress=limits["max_in_progress"],
+                board=None,
+            )
+            if not may_spawn:
+                return result
+            cap = limits["max_in_progress_per_profile"]
+            per_profile_cap = cap if isinstance(cap, int) and cap > 0 else None
+            running: Dict[str, int] = {}
+            if per_profile_cap is not None:
+                for prow in k.execute(
+                    "SELECT assignee, COUNT(*) AS n FROM tasks "
+                    "WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee"
+                ):
+                    running[prow["assignee"]] = int(prow["n"])
+            assignee = row["assignee"]
+            if not assignee:
+                assignee = kbd._kbda.fill_default_assignee(
+                    k, row["id"],
+                    kbd._resolve_default_assignee((cfg.get("default_assignee") or "").strip() or None),
+                    result, dry_run=False,
+                )
+                if not assignee:
+                    return result
+            kbd._dispatch_lane_task(
+                k, row, assignee, result,
+                lane="ready",
+                dry_run=False,
+                ttl_seconds=None,
+                board=None,
+                failure_limit=kbd.DEFAULT_FAILURE_LIMIT,
+                spawn_fn=None,
+                per_profile_cap=per_profile_cap,
+                per_profile_running=running,
+            )
+            return result
 
 
 def _start_now(out: Dict[str, Any], task_id: str, profile: str) -> Dict[str, Any]:
-    """Start this card's worker now, not the board's other ready cards with it.
+    """Start this card's worker now, and no other ready card.
 
-    A whole-board tick from a button starts whatever else is ready, up to a minute before the
-    gateway's own tick would: a card someone parked in ready can start because a different card
-    was handed to a profile. So this starts one card, through start_task_once. On a Hermes that
-    predates that function, it falls back to a tick and names every other card the tick started,
-    rather than
-    pretending only this one did.
+    start_task_once does that on a Hermes that has it. Otherwise _start_this_card does, still
+    one row. also_started stays empty: a button must not tick the board.
     """
     if out["status"] != "ready":
         return out
     cfg = (load_config() or {}).get("kanban") or {}
     limits = _start_limits(cfg)
     out.update(started=False, also_started=[], warning="")
-    others: List[str] = []
     res = _start_one_card(task_id, cfg, limits)
     if res is None:
-        res = _tick_board(cfg, limits)
-        others = [t for t, _, _ in res.spawned if t != task_id]
-        out["also_started"] = others
+        res = _start_this_card(task_id, cfg, limits)
     out["started"] = any(t == task_id for t, _, _ in res.spawned)
     busy = [n for t, _, n in res.skipped_per_profile_capped if t == task_id]
     guarded = [why for t, why in res.respawn_guarded if t == task_id]
-    if others:
-        out["warning"] = (f"Started {', '.join(others)} as well: this Hermes' dispatcher starts the"
-                          " whole board at once. Check those cards, or set kanban.max_spawn.")
-    elif out["started"] or res.skipped_locked:
+    if out["started"] or res.skipped_locked:
         pass  # a locked tick means another dispatcher is mid-tick and claims it now
     elif busy:
         out["warning"] = f"{profile} is busy with {busy[0]} card(s); it starts this one when one finishes."

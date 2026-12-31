@@ -6,6 +6,15 @@ The plugin's version lives in three places that must agree: `plugins/operations/
 version below has no section here, so `hermes plugins update` and the catalogue can always say
 which build an install is on.
 
+## 0.3.6
+
+**Scheduled cards actually start now.** A card parked "start at a set time" waited forever when
+the dispatcher was quiet, because a quiet dispatcher never entered `_on_tick` and nothing else
+released due cards. The plugin now releases due cards before dispatching, and a scheduled start
+records an `until` deadline (UTC) on the kanban task so the board itself can reclaim the card if
+the plugin is not around to start it. Single-card starts go through `start_task_once` when the
+installed Hermes has it, falling back to a one-row start that does not tick the whole board.
+
 ## 0.3.5
 
 **Operations no longer reads another app's database.** Until now every request, error, host and

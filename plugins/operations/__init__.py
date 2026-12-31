@@ -250,6 +250,9 @@ def _heartbeat(ctx, dry_run=False, **_):
     last_tick = ctx.state.get("heartbeat.last_tick")
     if last_tick is not None and not tick_due(last_tick, now):
         return None
+    # A quiet dispatcher never enters _on_tick, so a card parked until a time would
+    # wait forever. Release due cards first; a recent tick already did this.
+    _on_tick(dry_run=False)
     return sweep(ctx, "own-timer", now)
 
 
